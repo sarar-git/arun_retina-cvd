@@ -1,0 +1,13 @@
+# Overrides for the smoke test. Results made with this file mean nothing scientifically.
+data_source: synthetic
+raw_dir: data/synthetic
+work_dir: data/synthetic_processed
+out_dir: outputs/synthetic
+image_size: 64
+pretrained: false
+epochs: 2
+micro_batch: 4
+batch_size: 8
+seeds: [1, 2, 3]
+explain_per_class: 2
+ig_steps: 8

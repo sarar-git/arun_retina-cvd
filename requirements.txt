@@ -1,0 +1,16 @@
+# Python 3.11. The cu118 build is used because it is the newest PyTorch build that
+# supports both the local GTX 1050 (Pascal) and its installed driver (512.78).
+--extra-index-url https://download.pytorch.org/whl/cu118
+torch==2.7.1+cu118
+torchvision==0.22.1+cu118
+timm==1.0.32
+captum==0.8.0
+numpy<2.3
+pandas<3
+opencv-python-headless<5
+scikit-learn
+scipy
+matplotlib
+pyyaml
+streamlit
+pytest

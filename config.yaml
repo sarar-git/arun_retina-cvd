@@ -1,0 +1,30 @@
+# Shared by both groups, so the network is the only thing that differs.
+data_source: odir5k            # label stamped on every output; "synthetic" for smoke tests
+raw_dir: data/raw              # folder holding the unzipped Kaggle ODIR-5K download
+work_dir: data/processed       # splits.csv, audit report, cached images
+out_dir: outputs/odir5k        # results.csv, checkpoints, tables, figures
+
+# Data
+normal_per_positive: 1.0       # normal eyes sampled per hypertension eye
+split: {train: 0.70, val: 0.15, test: 0.15}
+split_seed: 2026               # fixed: every run of both groups sees the same images
+image_size: 384
+clahe_clip: 2.0
+clahe_tiles: 8
+
+# Training
+pretrained: true
+epochs: 40
+patience: 8
+batch_size: 16
+micro_batch: 16                # lower this if the GPU runs out of memory; use ONE value for all 40 runs
+lr: 1.0e-4
+head_lr: 1.0e-3                # newly initialised layers, both groups
+weight_decay: 0.05
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+save_checkpoints: true
+
+# Explainability
+explain_per_class: 20
+ig_steps: 32
+deletion_fraction: 0.10
