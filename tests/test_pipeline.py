@@ -8,12 +8,14 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from common import fold_and_seed, load_config, require_gpu  # noqa: E402
-from dataset import select_rows  # noqa: E402
-from models import build_model  # noqa: E402
-from prepare_data import balance_and_fold, build_eyes, label_eye  # noqa: E402
+from common import GROUP_KEYS, OPTIONS_OFF, fold_and_seed, load_config, require_gpu  # noqa: E402
+from dataset import FundusDataset, select_rows  # noqa: E402
+from models import build_model, load_disease_weights  # noqa: E402
+from prepare_data import all_eyes_table, balance_and_fold, build_eyes, eye_diseases, label_eye  # noqa: E402
 from preprocess import crop_fundus, preprocess  # noqa: E402
-from stats import OUTCOMES, group_statistics, independent_tests  # noqa: E402
+from stats import OUTCOMES, corrected_tests, group_statistics, independent_tests  # noqa: E402
+from train import WeightAverage  # noqa: E402
+from tune import load_trials, trial_config  # noqa: E402
 
 NORMAL = dict(N=1, D=0, G=0, C=0, A=0, H=0, M=0, O=0)
 HYPER = {**NORMAL, "N": 0, "H": 1}
@@ -106,3 +108,85 @@ def test_training_refuses_to_start_without_a_gpu(monkeypatch):
     with pytest.raises(SystemExit, match="GPU T4"):
         require_gpu(load_config())
     require_gpu({**load_config(), "allow_cpu": True})
+
+
+# Second experiment
+
+
+
+
+def test_first_experiment_defaults_are_all_off():
+    cfg = load_config()
+    assert all(cfg[k] == off for k, off in OPTIONS_OFF.items())
+
+
+@pytest.mark.parametrize("keywords, expected", [
+    ("normal fundus", "N"), ("suspected glaucoma,cataract", "GC"), ("pathological myopia", "M"),
+    ("moderate non proliferative retinopathy，hypertensive retinopathy", "DH"),
+    ("wet age-related macular degeneration", "A"), ("drusen", "O"), ("drusen,lens dust", "O"),
+])
+def test_eye_diseases_come_from_the_eyes_own_keywords(keywords, expected):
+    assert {c for c, on in eye_diseases(keywords).items() if on} == set(expected)
+
+
+def test_extra_training_eyes_never_come_from_held_out_patients(tmp_path, monkeypatch):
+    df = fake_patients()
+    df.loc[df.ID == 139, "Right-Diagnostic Keywords"] = "drusen"
+    eyes = build_eyes(df, {n: n for side in ("Left", "Right") for n in df[f"{side}-Fundus"]})
+    cfg = {**load_config(), "work_dir": tmp_path, "train_normals_per_positive": 1.25}
+    chosen = balance_and_fold(eyes, cfg)
+    table = all_eyes_table(eyes, chosen, cfg)
+    assert (table.extra_order > 0).sum() == (eyes.label == 0).sum() - 80
+    chosen.to_csv(tmp_path / "splits.csv", index=False)
+    table.to_csv(tmp_path / "all_eyes.csv", index=False)
+    monkeypatch.setattr("dataset.cv2.imread", lambda path: np.zeros((4, 4, 3), np.uint8))
+    for fold in range(1, 6):
+        rows = {s: FundusDataset(cfg, s, fold).rows for s in ("train", "val", "test", "pretrain")}
+        held = set(rows["val"].patient_id) | set(rows["test"].patient_id)
+        assert not held & set(rows["train"].patient_id) and not held & set(rows["pretrain"].patient_id)
+        train = rows["train"]
+        assert (train.label == 0).sum() == round((train.label == 1).sum() * 1.25)
+        assert train.image.is_unique and train.label.notna().all()
+        plain = FundusDataset({**cfg, "train_normals_per_positive": 0}, "train", fold).rows
+        assert list(plain.image) == list(train.image[:len(plain)])
+
+
+@pytest.mark.parametrize("group", [1, 2])
+def test_disease_weights_load_into_the_hypertension_model(group, tmp_path):
+    cfg = {**load_config(), "image_size": 64, "branch_loss": 0.3 if group == 2 else 0.0}
+    source = build_model(group, {**cfg, "branch_loss": 0.0}, pretrained=False, outputs=8)
+    assert source.eval()(torch.randn(2, 3, 64, 64)).shape == (2, 8)
+    torch.save({"state": source.state_dict()}, tmp_path / "p.pt")
+    target = build_model(group, cfg, pretrained=False)
+    load_disease_weights(target, tmp_path / "p.pt")
+    name = "backbone.conv1.weight" if group == 1 else "gate.weight"
+    assert torch.equal(target.state_dict()[name], source.state_dict()[name])
+
+
+def test_weight_average_follows_the_weights():
+    model = torch.nn.Linear(1, 1, bias=False)
+    average = WeightAverage(model, 0.5)
+    torch.nn.init.constant_(model.weight, 1.0)
+    for _ in range(40):
+        average.update(model)
+    assert average.model.weight.item() == pytest.approx(1.0, abs=1e-4)
+
+
+def test_both_models_get_equal_tuning_and_unused_seeds():
+    trials = load_trials()
+    assert len(trials["group1"]) == len(trials["group2"]) == 8
+    final_seeds = {fold_and_seed(r, load_config())[1] for r in range(1, 21)}
+    assert not final_seeds & {trials["first_seed"], *trials["extra_seeds"]}
+    for group in (1, 2):
+        for name in trials[f"group{group}"]:
+            assert set(trial_config(load_config(), trials, group, name)[f"group{group}"]) <= GROUP_KEYS
+
+
+def test_corrected_t_test_is_more_cautious():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame([{"run": r, "group": g, **{o: rng.normal(g, 1) for o in OUTCOMES}}
+                       for r in range(1, 21) for g in (1, 2)])
+    row = corrected_tests(df, 5).iloc[0]
+    d = df[df.group == 2].accuracy.to_numpy() - df[df.group == 1].accuracy.to_numpy()
+    assert row.t == pytest.approx(d.mean() / np.sqrt((1 / 20 + 1 / 3) * d.var(ddof=1)))
+    assert row.sig_2_tailed > independent_tests(df).iloc[0].sig_2_tailed

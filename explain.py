@@ -6,7 +6,7 @@ import pandas as pd
 import torch
 from captum.attr import IntegratedGradients, LayerAttribution, LayerGradCam
 
-from common import GROUPS, device, is_synthetic, load_config, parser, settings_id
+from common import GROUPS, device, group_config, is_synthetic, load_config, parser, settings_id
 from dataset import MEAN, STD, FundusDataset
 from models import build_model
 
@@ -19,7 +19,7 @@ def load_checkpoint(path, cfg, dev):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     if saved["image_size"] != cfg["image_size"]:
         raise SystemExit("Checkpoint was trained at a different image size than this config.")
-    model = build_model(saved["group"], cfg, pretrained=False)
+    model = build_model(saved["group"], group_config(cfg, saved["group"]), pretrained=False)
     model.load_state_dict({k: v.float() if v.is_floating_point() else v
                            for k, v in saved["state"].items()})
     return model.to(dev).eval(), saved

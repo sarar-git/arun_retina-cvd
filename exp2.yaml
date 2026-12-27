@@ -1,0 +1,7 @@
+# Second experiment (27 December 2026 to 2 January 2027). Use with: --config exp2.yaml
+# Same 386 eyes, folds and main outcome as the first experiment. Outputs are kept apart from it.
+work_dir: data/processed_exp2
+out_dir: outputs/odir5k_exp2
+splits_sha256: ae42b7003180c99e68f24524ba8b5c343b783a4e7c284aaabedbdc2e14937116
+disease_pretrain: true
+train_normals_per_positive: 3

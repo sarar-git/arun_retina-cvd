@@ -5,12 +5,14 @@ Rule (per eye):
   negative  the patient's only label is N and the eye's keywords are exactly "normal fundus"
   excluded  everything else, and any eye with an image-quality note
 """
+import hashlib
 import re
 
 import numpy as np
 import pandas as pd
 
-from common import is_synthetic, load_config, parser
+from common import is_synthetic, load_config, parser, uses_all_eyes
+from dataset import CLASSES
 
 DISEASES = list("DGCAHMO")
 QUALITY = ("lens dust", "low image quality", "image offset", "photographically invisible",
@@ -34,6 +36,35 @@ def label_eye(keywords, patient_labels):
     if keys == ["normal fundus"]:
         return (0, "negative") if only_normal else (None, "normal eye of a patient with disease")
     return None, "other finding"
+
+
+FINDINGS = {"D": ("diabetic retinopathy", "proliferative retinopathy"), "G": ("glaucoma",),
+            "C": ("cataract",), "A": ("macular degeneration",), "H": ("hypertensive",),
+            "M": ("myopia", "myopic")}
+
+
+def eye_diseases(keywords):
+    """0/1 for each ODIR-5K class, read from this eye's own keywords (the file labels patients)."""
+    keys = [k for k in tokens(keywords) if not any(q in k for q in QUALITY)]
+    found = {c: int(any(w in k for k in keys for w in words)) for c, words in FINDINGS.items()}
+    known = [w for words in FINDINGS.values() for w in words] + ["normal fundus"]
+    found["O"] = int(any(not any(w in k for w in known) for k in keys))
+    found["N"] = int(keys == ["normal fundus"])
+    return found
+
+
+def all_eyes_table(eyes, chosen, cfg):
+    """Every good-quality eye, for the second experiment's pretraining and extra normal eyes."""
+    usable = eyes[(eyes.path != "") & ~eyes.reason.str.startswith("low quality")].copy()
+    usable = usable.drop(columns=["label"]).join(
+        pd.DataFrame([eye_diseases(k) for k in usable.keywords], index=usable.index))
+    usable = usable[usable[CLASSES].any(axis=1)]
+    # A patient's other eye follows the patient's fold, so it can never leak into training.
+    usable["fold"] = usable.patient_id.map(chosen.groupby("patient_id").fold.first()).fillna(0).astype(int)
+    spare = usable.index[(usable.reason == "negative") & ~usable.image.isin(chosen.image)]
+    order = np.random.default_rng(cfg["split_seed"] + 1).permutation(len(spare)) + 1
+    usable["extra_order"] = pd.Series(order, index=spare).reindex(usable.index).fillna(0).astype(int)
+    return usable.reset_index(drop=True)
 
 
 def find_annotations(raw):
@@ -126,8 +157,20 @@ def main():
     cfg["work_dir"].mkdir(parents=True, exist_ok=True)
     # Paths differ between machines, so they stay out of splits.csv and its hash.
     chosen.drop(columns="path").to_csv(cfg["work_dir"] / "splits.csv", index=False, lineterminator="\n")
-    chosen[["image", "path"]].to_csv(cfg["work_dir"] / "image_paths.csv", index=False)
-    report = audit(eyes, chosen, source, cfg)
+    sha = hashlib.sha256((cfg["work_dir"] / "splits.csv").read_bytes()).hexdigest()
+    if cfg["splits_sha256"] and sha != cfg["splits_sha256"]:
+        raise SystemExit("splits.csv differs from the first experiment's, so the results would not be comparable.")
+    paths, report = chosen, audit(eyes, chosen, source, cfg)
+    if uses_all_eyes(cfg):
+        everything = all_eyes_table(eyes, chosen, cfg)
+        everything.drop(columns=["path", "keywords"]).to_csv(
+            cfg["work_dir"] / "all_eyes.csv", index=False, lineterminator="\n")
+        paths = everything
+        report += "\n".join(["", "## All good-quality eyes (second experiment)", "", "```",
+                             f"eyes {len(everything)}, patients {everything.patient_id.nunique()}",
+                             everything[CLASSES].sum().to_string(),
+                             f"spare normal eyes {(everything.extra_order > 0).sum()}", "```", ""])
+    paths[["image", "path"]].to_csv(cfg["work_dir"] / "image_paths.csv", index=False)
     (cfg["work_dir"] / "data_audit.md").write_text(report, encoding="utf-8")
     print(report)
 

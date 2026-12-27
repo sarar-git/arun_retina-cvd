@@ -22,6 +22,12 @@ FAIRNESS_KEYS = [
     "data_source", "image_size", "clahe_clip", "clahe_tiles", "pretrained", "epochs",
     "patience", "batch_size", "micro_batch", "lr", "head_lr", "weight_decay",
 ]
+# Added for the second experiment. Values left at "off" stay out of the hash, so the first
+# experiment keeps its settings_id.
+OPTIONS_OFF = dict(train_normals_per_positive=0, disease_pretrain=False, freeze_epochs=0, ema=0.0,
+                   branch_loss=0.0, group1={}, group2={})
+GROUP_KEYS = {"lr", "head_lr", "weight_decay", "freeze_epochs", "ema", "branch_loss",
+              "train_normals_per_positive", "disease_pretrain"}
 
 
 def parser(description):
@@ -46,6 +52,12 @@ def load_config(args=None):
         if unknown:
             raise SystemExit(f"Unknown config keys: {sorted(unknown)}")
         cfg.update(layer)
+    for group in ("group1", "group2"):
+        unknown = set(cfg[group]) - GROUP_KEYS
+        if unknown:
+            raise SystemExit(f"These cannot be set for one group only: {sorted(unknown)}")
+    if cfg["group1"].get("branch_loss"):
+        raise SystemExit("ResNet-50 has no branches, so branch_loss applies to group 2 only")
     if cfg["batch_size"] % cfg["micro_batch"]:
         raise SystemExit("batch_size must be a multiple of micro_batch")
     for key in ("raw_dir", "work_dir", "out_dir"):
@@ -54,10 +66,26 @@ def load_config(args=None):
     return cfg
 
 
+def group_config(cfg, group):
+    """The settings one group trains with: the shared ones plus its own."""
+    return {**cfg, **cfg[f"group{group}"]}
+
+
+def uses_all_eyes(cfg):
+    return any(group_config(cfg, g)[k] for g in GROUPS
+               for k in ("disease_pretrain", "train_normals_per_positive"))
+
+
 def settings_id(cfg):
     """Short hash of the training settings plus the exact split file."""
-    payload = json.dumps({k: cfg[k] for k in FAIRNESS_KEYS}, sort_keys=True).encode()
+    used = {k: cfg[k] for k in FAIRNESS_KEYS}
+    changed = {k: cfg[k] for k, off in OPTIONS_OFF.items() if cfg[k] != off}
+    if any(group_config(cfg, g)["disease_pretrain"] for g in GROUPS):
+        changed["pretrain_epochs"] = cfg["pretrain_epochs"]
+    payload = json.dumps({**used, **changed}, sort_keys=True).encode()
     payload += (cfg["work_dir"] / "splits.csv").read_bytes()
+    if uses_all_eyes(cfg):
+        payload += (cfg["work_dir"] / "all_eyes.csv").read_bytes()
     return hashlib.sha256(payload).hexdigest()[:10]
 
 

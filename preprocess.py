@@ -1,4 +1,7 @@
 """Fundus crop, CLAHE and resize. Processed images are cached to disk once."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import cv2
 import numpy as np
 import pandas as pd
@@ -45,21 +48,29 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     paths = pd.read_csv(cfg["work_dir"] / "image_paths.csv")
     unreadable = []
-    for image, path in paths.itertuples(index=False):
+
+    def one(item):
+        image, path = item
         target = out / f"{image}.png"
         if target.exists():
-            continue
+            return
         bgr = cv2.imread(path)
         if bgr is None:
             unreadable.append(image)
-            continue
+            return
         rgb = preprocess(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), cfg)
         cv2.imwrite(str(target), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:  # OpenCV releases Python's lock
+        list(pool.map(one, paths.itertuples(index=False)))
     print(f"{len(paths) - len(unreadable)} images ready in {out}")
     if unreadable:
-        splits = pd.read_csv(cfg["work_dir"] / "splits.csv")
-        splits[~splits.image.isin(unreadable)].to_csv(cfg["work_dir"] / "splits.csv", index=False, lineterminator="\n")
-        print(f"Dropped {len(unreadable)} unreadable files from splits.csv: {unreadable}")
+        for name in ("splits.csv", "all_eyes.csv"):
+            path = cfg["work_dir"] / name
+            if path.exists():
+                table = pd.read_csv(path)
+                table[~table.image.isin(unreadable)].to_csv(path, index=False, lineterminator="\n")
+        print(f"Dropped {len(unreadable)} unreadable files from the tables: {unreadable}")
 
 
 if __name__ == "__main__":

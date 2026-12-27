@@ -1,6 +1,7 @@
 """One run: train, stop early on validation AUROC, choose the threshold on validation, test once."""
 import copy
 import math
+import os
 import time
 
 import numpy as np
@@ -10,10 +11,10 @@ from sklearn.metrics import (accuracy_score, brier_score_loss, f1_score, precisi
                              recall_score, roc_auc_score, roc_curve)
 from torch.nn.functional import binary_cross_entropy_with_logits
 
-from common import (GROUPS, device, fold_and_seed, load_config, parser, require_gpu,
+from common import (GROUPS, device, fold_and_seed, group_config, load_config, parser, require_gpu,
                     seed_everything, settings_id)
 from dataset import loader
-from models import build_model
+from models import build_model, load_disease_weights
 
 
 def autocast(dev):
@@ -69,7 +70,37 @@ def inference_ms(model, cfg, dev, repeats=20):
     return (time.perf_counter() - start) / repeats * 1000
 
 
-def train_epoch(model, data, optimiser, schedule, scaler, pos_weight, cfg, dev):
+class WeightAverage:
+    """Running average of the weights over training steps, to smooth out the last few batches."""
+
+    def __init__(self, model, decay):
+        self.model, self.decay, self.steps = copy.deepcopy(model).eval(), decay, 0
+
+    @torch.no_grad()
+    def update(self, model):
+        self.steps += 1
+        decay = min(self.decay, self.steps / (self.steps + 9))  # follow closely at the start
+        for mean, new in zip(self.model.state_dict().values(), model.state_dict().values()):
+            if mean.is_floating_point():
+                mean.lerp_(new, 1 - decay)
+            else:
+                mean.copy_(new)
+
+
+def loss_sum(model, x, y, pos_weight, cfg, dev):
+    def bce(logit):
+        return binary_cross_entropy_with_logits(logit.float(), y, pos_weight=pos_weight, reduction="sum")
+
+    if not cfg["branch_loss"]:
+        with autocast(dev):
+            logit = model(x)
+        return bce(logit)
+    with autocast(dev):
+        logit, branches = model(x, return_branches=True)
+    return bce(logit) + cfg["branch_loss"] * sum(bce(b) for b in branches)
+
+
+def train_epoch(model, data, optimiser, schedule, scaler, pos_weight, cfg, dev, average=None):
     model.train()
     accumulate = cfg["batch_size"] // cfg["micro_batch"]
     n, total, seen = len(data.dataset), 0.0, 0
@@ -79,10 +110,7 @@ def train_epoch(model, data, optimiser, schedule, scaler, pos_weight, cfg, dev):
         # Divide by the true size of this effective batch, which is smaller at the epoch's end.
         batch_start = (i // accumulate) * cfg["batch_size"]
         effective = min(cfg["batch_size"], n - batch_start)
-        with autocast(dev):
-            logit = model(x)
-        loss = binary_cross_entropy_with_logits(logit.float(), y, pos_weight=pos_weight,
-                                                reduction="sum") / effective
+        loss = loss_sum(model, x, y, pos_weight, cfg, dev) / effective
         scaler.scale(loss).backward()
         total += loss.item() * effective
         seen += len(x)
@@ -92,78 +120,123 @@ def train_epoch(model, data, optimiser, schedule, scaler, pos_weight, cfg, dev):
             scaler.update()
             if scaler.get_scale() >= scale:  # a lower scale means this step was skipped
                 schedule.step()
+                if average:
+                    average.update(model)
             optimiser.zero_grad(set_to_none=True)
     return total / seen
 
 
-def run_one(cfg, group, run):
-    require_gpu(cfg)
-    fold, seed = fold_and_seed(run, cfg)
-    dev = device()
-    run_id = settings_id(cfg)
-    seed_everything(seed)
-    model = build_model(group, cfg).to(dev)
-    seed_everything(seed)  # same augmentation stream start for both groups
-
-    train, val, test = (loader(cfg, s, fold, seed) for s in ("train", "val", "test"))
-    labels = train.dataset.rows.label
-    pos_weight = torch.tensor((labels == 0).sum() / (labels == 1).sum(),
-                              dtype=torch.float32, device=dev)
-
+def make_optimiser(model, n_train, epochs, cfg):
     head = list(model.head_parameters())
     head_ids = {id(p) for p in head}
     body = [p for p in model.parameters() if id(p) not in head_ids]
     optimiser = torch.optim.AdamW([{"params": body, "lr": cfg["lr"]},
                                    {"params": head, "lr": cfg["head_lr"]}],
                                   weight_decay=cfg["weight_decay"])
-    steps = math.ceil(len(train.dataset) / cfg["batch_size"]) * cfg["epochs"]
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, steps)
+    steps = math.ceil(n_train / cfg["batch_size"]) * epochs
+    return body, optimiser, torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, steps)
+
+
+def pretrained_path(cfg, group, fold):
+    return cfg["out_dir"] / "pretrained" / f"group{group}_fold{fold}.pt"
+
+
+def fit(cfg, group, fold, seed):
+    """Train one model for one fold. Uses the training and validation folds only."""
+    cfg, dev = group_config(cfg, group), device()
+    seed_everything(seed)
+    model = build_model(group, cfg)
+    if cfg["disease_pretrain"]:
+        load_disease_weights(model, pretrained_path(cfg, group, fold))
+    model = model.to(dev)
+    seed_everything(seed)  # same augmentation stream start for both groups
+
+    train, val = (loader(cfg, s, fold, seed) for s in ("train", "val"))
+    labels = train.dataset.rows.label
+    pos_weight = torch.tensor((labels == 0).sum() / (labels == 1).sum(),
+                              dtype=torch.float32, device=dev)
+
+    body, optimiser, schedule = make_optimiser(model, len(train.dataset), cfg["epochs"], cfg)
+    average = WeightAverage(model, cfg["ema"]) if cfg["ema"] else None
+    judged = average.model if average else model
     scaler = torch.amp.GradScaler(dev.type, enabled=dev.type == "cuda")
 
     best, best_state, best_epoch, history = -1.0, None, 0, []
     start = time.perf_counter()
     for epoch in range(1, cfg["epochs"] + 1):
-        loss = train_epoch(model, train, optimiser, schedule, scaler, pos_weight, cfg, dev)
-        probs, y = predict(model, val, dev)
+        for p in body:
+            p.requires_grad_(epoch > cfg["freeze_epochs"])
+        loss = train_epoch(model, train, optimiser, schedule, scaler, pos_weight, cfg, dev, average)
+        probs, y = predict(judged, val, dev)
         auroc = roc_auc_score(y, probs)
         history.append(dict(epoch=epoch, train_loss=loss, val_auroc=auroc))
         print(f"  group {group} fold {fold} seed {seed} epoch {epoch:02d}  loss {loss:.4f}  val AUROC {auroc:.4f}",
               flush=True)
         if auroc > best:
             best, best_epoch = auroc, epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_state = {k: v.detach().cpu().clone() for k, v in judged.state_dict().items()}
         elif epoch - best_epoch >= cfg["patience"]:
             break
     train_minutes = (time.perf_counter() - start) / 60
 
     model.load_state_dict(best_state)
     val_probs, val_y = predict(model, val, dev)
-    threshold = youden_threshold(val_y, val_probs)
+    return dict(model=model, state=best_state, history=history, threshold=youden_threshold(val_y, val_probs),
+                val_auroc=best, val_brier=brier_score_loss(val_y, val_probs), best_epoch=best_epoch,
+                epochs_run=epoch, train_minutes=train_minutes)
+
+
+def add_row(path, row):
+    """Append one result. The lock lets two GPUs share a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix(".lock")
+    for _ in range(600):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL))
+            break
+        except (FileExistsError, PermissionError):
+            time.sleep(0.1)
+    else:
+        raise SystemExit(f"{lock} was left by a stopped run. Delete it and start again.")
+    try:
+        pd.DataFrame([row]).to_csv(path, mode="a", header=not path.exists(), index=False)
+    finally:
+        lock.unlink()
+
+
+def run_one(cfg, group, run):
+    """Train one model, then use its test fold once."""
+    require_gpu(cfg)
+    fold, seed = fold_and_seed(run, cfg)
+    run_id, dev = settings_id(cfg), device()
+    fitted = fit(cfg, group, fold, seed)
+    model, threshold = fitted["model"], fitted["threshold"]
+    test = loader(cfg, "test", fold)
     test_probs, test_y = predict(model, test, dev)
     row = dict(run=run, fold=fold, seed=seed, group=group, model=GROUPS[group],
                **evaluate(test_y, test_probs, threshold),
-               threshold=threshold, val_auroc=best, best_epoch=best_epoch, epochs_run=epoch,
-               train_minutes=train_minutes, inference_ms=inference_ms(model, cfg, dev),
+               threshold=threshold, val_auroc=fitted["val_auroc"], best_epoch=fitted["best_epoch"],
+               epochs_run=fitted["epochs_run"], train_minutes=fitted["train_minutes"],
+               inference_ms=inference_ms(model, cfg, dev),
                parameters=sum(p.numel() for p in model.parameters()),
                gpu=torch.cuda.get_device_name() if dev.type == "cuda" else "cpu",
                data_source=cfg["data_source"], settings_id=run_id)
 
     run_dir = cfg["out_dir"] / "runs" / f"group{group}_run{run:02d}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(history).to_csv(run_dir / "history.csv", index=False)
+    pd.DataFrame(fitted["history"]).to_csv(run_dir / "history.csv", index=False)
     preds = test.dataset.rows[["patient_id", "eye", "image", "label"]].copy()
     preds["probability"] = test_probs
     preds.to_csv(run_dir / "test_predictions.csv", index=False)
     if cfg["save_checkpoints"]:
-        half = {k: v.half() if v.is_floating_point() else v for k, v in best_state.items()}
+        half = {k: v.half() if v.is_floating_point() else v for k, v in fitted["state"].items()}
         torch.save(dict(state=half, group=group, run=run, fold=fold, seed=seed, threshold=threshold,
                         image_size=cfg["image_size"], clahe_clip=cfg["clahe_clip"],
                         clahe_tiles=cfg["clahe_tiles"], data_source=cfg["data_source"],
                         settings_id=run_id), run_dir / "model.pt")
 
-    results = cfg["out_dir"] / "results.csv"
-    pd.DataFrame([row]).to_csv(results, mode="a", header=not results.exists(), index=False)
-    return copy.copy(row)
+    add_row(cfg["out_dir"] / "results.csv", row)
+    return row
 
 
 def main():

@@ -25,6 +25,17 @@ runs: 20                       # per group; runs 1-5 are folds 1-5 with seed 1, 
 save_checkpoints: true
 allow_cpu: false               # false: stop with a message when no GPU is found
 
+# Second experiment. These defaults switch every change off, which reproduces the first experiment.
+train_normals_per_positive: 0  # total normal eyes per hypertension eye in training folds; 0 = only the balanced ones
+disease_pretrain: false        # start from a model pretrained on all ODIR-5K disease labels
+pretrain_epochs: 8
+freeze_epochs: 0               # train only the new layers for this many epochs first
+ema: 0.0                       # decay of the running average of the weights; 0 = off
+branch_loss: 0.0               # fusion only: weight of each branch's own loss
+group1: {}                     # settings that apply to one group only
+group2: {}
+splits_sha256: ""              # if set, splits.csv must match, so both experiments test the same eyes
+
 # Explainability
 explain_per_class: 20
 ig_steps: 32

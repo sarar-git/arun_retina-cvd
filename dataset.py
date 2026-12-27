@@ -7,6 +7,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from preprocess import cache_dir
 
+CLASSES = list("NDGCAHMO")  # ODIR-5K disease classes, one column each in all_eyes.csv
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
@@ -37,11 +38,35 @@ def select_rows(table, split, fold, folds):
     return table[chosen].reset_index(drop=True)
 
 
+def held_out(eyes, fold, folds):
+    """Eyes of any patient in the test or validation fold. fold is 0 for patients in no fold."""
+    return eyes.fold.isin([fold, fold % folds + 1])
+
+
+def add_normals(rows, eyes, fold, cfg):
+    """Add unused normal eyes to a training set, in one fixed order, never from held-out patients."""
+    extra = eyes[(eyes.extra_order > 0) & ~held_out(eyes, fold, cfg["folds"])]
+    wanted = round((rows.label == 1).sum() * cfg["train_normals_per_positive"]) - (rows.label == 0).sum()
+    extra = extra.sort_values("extra_order").head(max(0, wanted)).assign(label=0)
+    return pd.concat([rows, extra[["patient_id", "eye", "image", "label", "fold"]]], ignore_index=True)
+
+
 class FundusDataset(Dataset):
+    """split is train, val or test for the hypertension task, or pretrain for all disease labels."""
+
     def __init__(self, cfg, split, fold):
-        table = pd.read_csv(cfg["work_dir"] / "splits.csv")
-        self.rows = select_rows(table, split, fold, cfg["folds"])
-        self.train = split == "train"
+        if split == "pretrain":
+            eyes = pd.read_csv(cfg["work_dir"] / "all_eyes.csv")
+            self.rows = eyes[~held_out(eyes, fold, cfg["folds"])].reset_index(drop=True)
+            self.targets = torch.tensor(self.rows[CLASSES].to_numpy(), dtype=torch.float32)
+        else:
+            table = pd.read_csv(cfg["work_dir"] / "splits.csv")
+            self.rows = select_rows(table, split, fold, cfg["folds"])
+            if split == "train" and cfg["train_normals_per_positive"]:
+                eyes = pd.read_csv(cfg["work_dir"] / "all_eyes.csv")
+                self.rows = add_normals(self.rows, eyes, fold, cfg)
+            self.targets = torch.tensor(self.rows.label.to_numpy(), dtype=torch.float32)
+        self.train = split in ("train", "pretrain")
         self.images = []
         for name in self.rows.image:
             bgr = cv2.imread(str(cache_dir(cfg) / f"{name}.png"))
@@ -54,11 +79,11 @@ class FundusDataset(Dataset):
 
     def __getitem__(self, i):
         rgb = augment(self.images[i]) if self.train else self.images[i]
-        return to_tensor(rgb), torch.tensor(float(self.rows.label[i]))
+        return to_tensor(rgb), self.targets[i]
 
 
 def loader(cfg, split, fold, seed=0):
-    train = split == "train"
+    train = split in ("train", "pretrain")
     # Shuffling has its own generator so both groups see the same batch order for a seed.
     return DataLoader(FundusDataset(cfg, split, fold), batch_size=cfg["micro_batch"], shuffle=train,
                       generator=torch.Generator().manual_seed(seed) if train else None,

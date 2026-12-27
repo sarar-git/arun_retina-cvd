@@ -58,6 +58,25 @@ def independent_tests(df):
     return pd.DataFrame(rows)
 
 
+def corrected_tests(df, folds):
+    """Nadeau and Bengio's corrected t-test for repeated cross-validation.
+
+    The runs of a group share eyes, which the ordinary t-test ignores. This test compares the two
+    models run by run and widens the variance by the test/training size ratio.
+    """
+    rows, ratio = [], 1 / (folds - 2)  # one test fold for every (folds - 2) training folds
+    for outcome in OUTCOMES:
+        wide = df.pivot(index="run", columns="group", values=outcome)
+        d = (wide[2] - wide[1]).dropna()
+        se = np.sqrt((1 / len(d) + ratio) * d.var(ddof=1))
+        t = d.mean() / se if se else np.nan
+        half = stats.t.ppf(0.975, len(d) - 1) * se
+        rows.append(dict(outcome=outcome, fusion_minus_resnet=d.mean(), t=t, df=len(d) - 1,
+                         sig_2_tailed=2 * stats.t.sf(abs(t), len(d) - 1),
+                         ci_lower=d.mean() - half, ci_upper=d.mean() + half))
+    return pd.DataFrame(rows)
+
+
 def plot_accuracy(table, path, synthetic):
     acc = table[table.outcome == "accuracy"]
     fig, ax = plt.subplots(figsize=(5, 4.2), dpi=200)
@@ -108,6 +127,8 @@ def main():
         variables=kinds, outcomes=" ".join(OUTCOMES)), encoding="utf-8")
     groups.to_csv(out / "table2_group_statistics.csv", index=False)
     tests.to_csv(out / "table3_independent_t_test.csv", index=False)
+    corrected = corrected_tests(df, cfg["folds"])
+    corrected.to_csv(out / "corrected_t_test.csv", index=False)
     plot_accuracy(groups, out / "fig3_mean_accuracy.png", synthetic)
 
     lines = [f"# {WARNING}" if synthetic else "# Values for the paper", ""]
@@ -115,7 +136,8 @@ def main():
         lines += [f"**Incomplete: runs per group {sizes.to_dict()}, the paper needs 20.**", ""]
     lines += ["Accuracy, sensitivity, specificity and F1 are percentages.", "", "```",
               groups.round(4).to_string(index=False), "", tests.round(4).to_string(index=False),
-              "```", ""]
+              "", "Corrected for runs that share eyes (Nadeau and Bengio):",
+              corrected.round(4).to_string(index=False), "```", ""]
     text = "\n".join(lines)
     (out / "summary.md").write_text(text, encoding="utf-8")
     print(text)

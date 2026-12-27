@@ -1,0 +1,24 @@
+# Trials written down before any of them ran. Eight per model, compared on validation folds only.
+# Anything not listed uses `base`. The extra seeds are not used by the final runs (seeds 1-4).
+base: {disease_pretrain: true, train_normals_per_positive: 3, ema: 0.98, freeze_epochs: 3}
+first_seed: 101
+extra_seeds: [102, 103]        # only for the best `finalists` of each model
+finalists: 3
+group1:
+  first_experiment: {disease_pretrain: false, train_normals_per_positive: 0, ema: 0.0, freeze_epochs: 0}
+  pretrain: {train_normals_per_positive: 0, ema: 0.0, freeze_epochs: 0}
+  pretrain_normals: {ema: 0.0, freeze_epochs: 0}
+  pretrain_normals_average: {freeze_epochs: 0}
+  all: {}
+  all_low_lr: {lr: 3.0e-5}
+  all_high_lr: {lr: 3.0e-4}
+  all_more_normals: {train_normals_per_positive: 6}
+group2:
+  first_experiment: {disease_pretrain: false, train_normals_per_positive: 0, ema: 0.0, freeze_epochs: 0}
+  pretrain: {train_normals_per_positive: 0, ema: 0.0, freeze_epochs: 0}
+  pretrain_normals: {ema: 0.0, freeze_epochs: 0}
+  pretrain_normals_average: {freeze_epochs: 0}
+  all: {}
+  all_low_lr: {lr: 3.0e-5}
+  all_branch_loss: {branch_loss: 0.3}
+  all_branch_loss_low_lr: {branch_loss: 0.3, lr: 3.0e-5}
