@@ -1,12 +1,13 @@
-"""Run every seed for both groups. Finished runs are skipped, so it can be stopped and resumed."""
+"""Run every fold and seed for both groups. Finished runs are skipped, so it can be stopped and resumed."""
 import pandas as pd
 
-from common import load_config, parser, settings_id
+from common import load_config, parser, require_gpu, settings_id
 from train import run_one
 
 
 def main():
     cfg = load_config(parser(__doc__).parse_args())
+    require_gpu(cfg)
     current, results = settings_id(cfg), cfg["out_dir"] / "results.csv"
     done = set()
     if results.exists():
@@ -17,11 +18,11 @@ def main():
                 "Mixing them would make the t-test invalid. Move that file away, or restore "
                 "the earlier settings.")
         done = set(zip(old.group, old.run))
-    todo = [(g, s) for s in cfg["seeds"] for g in (1, 2) if (g, s) not in done]
+    todo = [(g, r) for r in range(1, cfg["runs"] + 1) for g in (1, 2) if (g, r) not in done]
     print(f"{len(done)} runs already finished, {len(todo)} to go")
-    for i, (group, seed) in enumerate(todo, 1):
-        print(f"[{i}/{len(todo)}] group {group}, seed {seed}", flush=True)
-        row = run_one(cfg, group, seed)
+    for i, (group, run) in enumerate(todo, 1):
+        print(f"[{i}/{len(todo)}] group {group}, run {run}", flush=True)
+        row = run_one(cfg, group, run)
         print(f"  test accuracy {row['accuracy']:.4f}  AUROC {row['auroc']:.4f}  "
               f"({row['train_minutes']:.1f} min)", flush=True)
 

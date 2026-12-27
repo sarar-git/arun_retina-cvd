@@ -74,5 +74,19 @@ def device():
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def fold_and_seed(run, cfg):
+    """Run 1..folds use seed 1 on each fold in turn, the next block uses seed 2, and so on."""
+    return (run - 1) % cfg["folds"] + 1, (run - 1) // cfg["folds"] + 1
+
+
+def require_gpu(cfg):
+    """Stop instead of silently training for days on a CPU."""
+    if not torch.cuda.is_available() and not cfg["allow_cpu"]:
+        raise SystemExit(
+            "No NVIDIA GPU found, so training was not started.\n"
+            "On Kaggle: Settings > Accelerator > GPU T4 (a TPU does not work with this code).\n"
+            "To train on the CPU anyway, add --set allow_cpu=true")
+
+
 def is_synthetic(cfg):
     return cfg["data_source"] != "odir5k"

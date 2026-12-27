@@ -10,7 +10,8 @@ from sklearn.metrics import (accuracy_score, brier_score_loss, f1_score, precisi
                              recall_score, roc_auc_score, roc_curve)
 from torch.nn.functional import binary_cross_entropy_with_logits
 
-from common import GROUPS, device, load_config, parser, seed_everything, settings_id
+from common import (GROUPS, device, fold_and_seed, load_config, parser, require_gpu,
+                    seed_everything, settings_id)
 from dataset import loader
 from models import build_model
 
@@ -95,14 +96,16 @@ def train_epoch(model, data, optimiser, schedule, scaler, pos_weight, cfg, dev):
     return total / seen
 
 
-def run_one(cfg, group, seed):
+def run_one(cfg, group, run):
+    require_gpu(cfg)
+    fold, seed = fold_and_seed(run, cfg)
     dev = device()
     run_id = settings_id(cfg)
     seed_everything(seed)
     model = build_model(group, cfg).to(dev)
     seed_everything(seed)  # same augmentation stream start for both groups
 
-    train, val, test = (loader(cfg, s, seed) for s in ("train", "val", "test"))
+    train, val, test = (loader(cfg, s, fold, seed) for s in ("train", "val", "test"))
     labels = train.dataset.rows.label
     pos_weight = torch.tensor((labels == 0).sum() / (labels == 1).sum(),
                               dtype=torch.float32, device=dev)
@@ -124,7 +127,7 @@ def run_one(cfg, group, seed):
         probs, y = predict(model, val, dev)
         auroc = roc_auc_score(y, probs)
         history.append(dict(epoch=epoch, train_loss=loss, val_auroc=auroc))
-        print(f"  group {group} seed {seed} epoch {epoch:02d}  loss {loss:.4f}  val AUROC {auroc:.4f}",
+        print(f"  group {group} fold {fold} seed {seed} epoch {epoch:02d}  loss {loss:.4f}  val AUROC {auroc:.4f}",
               flush=True)
         if auroc > best:
             best, best_epoch = auroc, epoch
@@ -137,7 +140,7 @@ def run_one(cfg, group, seed):
     val_probs, val_y = predict(model, val, dev)
     threshold = youden_threshold(val_y, val_probs)
     test_probs, test_y = predict(model, test, dev)
-    row = dict(run=seed, group=group, model=GROUPS[group],
+    row = dict(run=run, fold=fold, seed=seed, group=group, model=GROUPS[group],
                **evaluate(test_y, test_probs, threshold),
                threshold=threshold, val_auroc=best, best_epoch=best_epoch, epochs_run=epoch,
                train_minutes=train_minutes, inference_ms=inference_ms(model, cfg, dev),
@@ -145,7 +148,7 @@ def run_one(cfg, group, seed):
                gpu=torch.cuda.get_device_name() if dev.type == "cuda" else "cpu",
                data_source=cfg["data_source"], settings_id=run_id)
 
-    run_dir = cfg["out_dir"] / "runs" / f"group{group}_seed{seed:02d}"
+    run_dir = cfg["out_dir"] / "runs" / f"group{group}_run{run:02d}"
     run_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(history).to_csv(run_dir / "history.csv", index=False)
     preds = test.dataset.rows[["patient_id", "eye", "image", "label"]].copy()
@@ -153,7 +156,7 @@ def run_one(cfg, group, seed):
     preds.to_csv(run_dir / "test_predictions.csv", index=False)
     if cfg["save_checkpoints"]:
         half = {k: v.half() if v.is_floating_point() else v for k, v in best_state.items()}
-        torch.save(dict(state=half, group=group, seed=seed, threshold=threshold,
+        torch.save(dict(state=half, group=group, run=run, fold=fold, seed=seed, threshold=threshold,
                         image_size=cfg["image_size"], clahe_clip=cfg["clahe_clip"],
                         clahe_tiles=cfg["clahe_tiles"], data_source=cfg["data_source"],
                         settings_id=run_id), run_dir / "model.pt")
@@ -166,9 +169,9 @@ def run_one(cfg, group, seed):
 def main():
     p = parser(__doc__)
     p.add_argument("--group", type=int, choices=[1, 2], required=True)
-    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--run", type=int, default=1, help="1-20; sets the fold and seed")
     args = p.parse_args()
-    row = run_one(load_config(args), args.group, args.seed)
+    row = run_one(load_config(args), args.group, args.run)
     print("\n".join(f"{k:>14}: {v}" for k, v in row.items()))
 
 

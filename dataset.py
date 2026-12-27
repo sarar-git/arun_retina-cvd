@@ -29,10 +29,18 @@ def augment(rgb):
     return (np.clip(out, 0, 255) * lit).astype(np.uint8)
 
 
+def select_rows(table, split, fold, folds):
+    """Fold k is the test set, the next fold is validation, and the other folds are training."""
+    val_fold = fold % folds + 1
+    chosen = {"test": table.fold == fold, "val": table.fold == val_fold,
+              "train": ~table.fold.isin([fold, val_fold])}[split]
+    return table[chosen].reset_index(drop=True)
+
+
 class FundusDataset(Dataset):
-    def __init__(self, cfg, split):
+    def __init__(self, cfg, split, fold):
         table = pd.read_csv(cfg["work_dir"] / "splits.csv")
-        self.rows = table[table.split == split].reset_index(drop=True)
+        self.rows = select_rows(table, split, fold, cfg["folds"])
         self.train = split == "train"
         self.images = []
         for name in self.rows.image:
@@ -49,9 +57,9 @@ class FundusDataset(Dataset):
         return to_tensor(rgb), torch.tensor(float(self.rows.label[i]))
 
 
-def loader(cfg, split, seed=0):
+def loader(cfg, split, fold, seed=0):
     train = split == "train"
     # Shuffling has its own generator so both groups see the same batch order for a seed.
-    return DataLoader(FundusDataset(cfg, split), batch_size=cfg["micro_batch"], shuffle=train,
+    return DataLoader(FundusDataset(cfg, split, fold), batch_size=cfg["micro_batch"], shuffle=train,
                       generator=torch.Generator().manual_seed(seed) if train else None,
                       pin_memory=torch.cuda.is_available())

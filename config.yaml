@@ -6,8 +6,8 @@ out_dir: outputs/odir5k        # results.csv, checkpoints, tables, figures
 
 # Data
 normal_per_positive: 1.0       # normal eyes sampled per hypertension eye
-split: {train: 0.70, val: 0.15, test: 0.15}
-split_seed: 2026               # fixed: every run of both groups sees the same images
+folds: 5                       # patient-level cross-validation
+split_seed: 2026               # fixed: both groups see the same folds
 image_size: 384
 clahe_clip: 2.0
 clahe_tiles: 8
@@ -21,8 +21,9 @@ micro_batch: 16                # lower this if the GPU runs out of memory; use O
 lr: 1.0e-4
 head_lr: 1.0e-3                # newly initialised layers, both groups
 weight_decay: 0.05
-seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+runs: 20                       # per group; runs 1-5 are folds 1-5 with seed 1, runs 6-10 use seed 2, ...
 save_checkpoints: true
+allow_cpu: false               # false: stop with a message when no GPU is found
 
 # Explainability
 explain_per_class: 20

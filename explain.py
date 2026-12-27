@@ -87,15 +87,15 @@ def explain_image(model, x, rgb, threshold, ig_steps):
 def main():
     p = parser(__doc__)
     p.add_argument("--group", type=int, choices=[1, 2], default=2)
-    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--run", type=int, default=1)
     args = p.parse_args()
     cfg, dev = load_config(args), device()
-    path = cfg["out_dir"] / "runs" / f"group{args.group}_seed{args.seed:02d}" / "model.pt"
+    path = cfg["out_dir"] / "runs" / f"group{args.group}_run{args.run:02d}" / "model.pt"
     model, saved = load_checkpoint(path, cfg, dev)
     if saved["settings_id"] != settings_id(cfg):
         raise SystemExit("This checkpoint was trained on a different split or settings.")
 
-    test = FundusDataset(cfg, "test")
+    test = FundusDataset(cfg, "test", saved["fold"])
     out = cfg["out_dir"] / "explain" / path.parent.name
     out.mkdir(parents=True, exist_ok=True)
     rng, records = np.random.default_rng(0), []
@@ -129,7 +129,7 @@ def main():
 
     table = pd.DataFrame(records).assign(data_source=cfg["data_source"])
     table.to_csv(out / "explain_metrics.csv", index=False)
-    print(f"{GROUPS[args.group]}, seed {args.seed}: {len(table)} heatmaps saved in {out}")
+    print(f"{GROUPS[args.group]}, run {args.run}: {len(table)} heatmaps saved in {out}")
     print(table.filter(regex="border|drop").mean().round(4).to_string())
 
 

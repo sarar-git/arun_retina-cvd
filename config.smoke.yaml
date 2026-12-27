@@ -5,9 +5,10 @@ work_dir: data/synthetic_processed
 out_dir: outputs/synthetic
 image_size: 64
 pretrained: false
+allow_cpu: true
 epochs: 2
 micro_batch: 4
 batch_size: 8
-seeds: [1, 2, 3]
+runs: 2
 explain_per_class: 2
 ig_steps: 8

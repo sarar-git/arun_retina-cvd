@@ -1,4 +1,4 @@
-"""Label eyes, balance classes, split by patient, and write splits.csv plus a data audit.
+"""Label eyes, balance classes, make patient-level folds, and write splits.csv plus a data audit.
 
 Rule (per eye):
   positive  the eye's keywords contain "hypertensive retinopathy"
@@ -69,7 +69,7 @@ def build_eyes(df, images):
     return pd.DataFrame(rows)
 
 
-def balance_and_split(eyes, cfg):
+def balance_and_fold(eyes, cfg):
     rng = np.random.default_rng(cfg["split_seed"])
     pos, neg = eyes[eyes.label == 1], eyes[eyes.label == 0]
     if pos.empty or neg.empty:
@@ -78,25 +78,25 @@ def balance_and_split(eyes, cfg):
     neg = neg.iloc[np.sort(rng.choice(len(neg), n_neg, replace=False))]
     chosen = pd.concat([pos, neg]).astype({"label": int})
 
-    # Every chosen patient has eyes of one class only, so splitting patients within each
-    # class keeps the classes balanced and both eyes of a patient together.
-    split_of = {}
+    # Every chosen patient has eyes of one class only, so dealing patients out within each
+    # class keeps every fold balanced and both eyes of a patient together. Patients with two
+    # chosen eyes are dealt first so the folds also hold similar numbers of eyes.
+    fold_of = {}
     for _, group in chosen.groupby("label"):
-        ids = rng.permutation(group.patient_id.unique())
-        n_test = max(1, round(len(ids) * cfg["split"]["test"]))
-        n_val = max(1, round(len(ids) * cfg["split"]["val"]))
-        for i, pid in enumerate(ids):
-            split_of[pid] = "test" if i < n_test else "val" if i < n_test + n_val else "train"
-    chosen["split"] = chosen.patient_id.map(split_of)
-    assert (chosen.groupby("patient_id").split.nunique() == 1).all(), "patient leakage"
-    return chosen.sort_values(["split", "label", "patient_id", "eye"]).reset_index(drop=True)
+        eyes_per_patient = group.patient_id.value_counts()
+        ids = rng.permutation(np.sort(group.patient_id.unique()))
+        ids = sorted(ids, key=lambda pid: -eyes_per_patient[pid])
+        fold_of.update({pid: i % cfg["folds"] + 1 for i, pid in enumerate(ids)})
+    chosen["fold"] = chosen.patient_id.map(fold_of)
+    assert (chosen.groupby("patient_id").fold.nunique() == 1).all(), "patient leakage"
+    return chosen.sort_values(["fold", "label", "patient_id", "eye"]).reset_index(drop=True)
 
 
 def audit(eyes, chosen, source, cfg):
     positives = eyes[eyes.label == 1]
     extra = positives.keywords.map(lambda k: len(tokens(k)) > 1).sum()
     suspected = positives.keywords.str.contains("suspected hypertensive", case=False).sum()
-    counts = chosen.groupby(["split", "label"]).agg(
+    counts = chosen.groupby(["fold", "label"]).agg(
         eyes=("image", "size"), patients=("patient_id", "nunique")).reset_index()
     demo = chosen.groupby("label").agg(
         mean_age=("age", "mean"), female=("sex", lambda s: (s == "Female").mean())).reset_index()
@@ -109,7 +109,7 @@ def audit(eyes, chosen, source, cfg):
         eyes.reason.value_counts().to_string(), "```", "",
         f"Positive eyes that also carry another finding: {extra}", "",
         f"Positive eyes marked only as suspected: {suspected}", "",
-        "## Final split (0 = normal, 1 = hypertension)", "", "```",
+        "## Cross-validation folds (0 = normal, 1 = hypertension)", "", "```",
         counts.to_string(index=False), "```", "",
         "## Age and sex by class", "",
         "A large age gap means a model could score well by reading age instead of hypertension.",
@@ -122,7 +122,7 @@ def main():
     cfg = load_config(parser(__doc__).parse_args())
     source, df = find_annotations(cfg["raw_dir"])
     eyes = build_eyes(df, index_images(cfg["raw_dir"]))
-    chosen = balance_and_split(eyes, cfg)
+    chosen = balance_and_fold(eyes, cfg)
     cfg["work_dir"].mkdir(parents=True, exist_ok=True)
     # Paths differ between machines, so they stay out of splits.csv and its hash.
     chosen.drop(columns="path").to_csv(cfg["work_dir"] / "splits.csv", index=False, lineterminator="\n")

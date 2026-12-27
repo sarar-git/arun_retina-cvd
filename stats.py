@@ -1,4 +1,4 @@
-"""Group statistics and independent t-test matching SPSS, plus the SPSS import files and Fig. 3."""
+"""Group statistics and independent t-test matching PSPP and SPSS, plus their import files and Fig. 3."""
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -14,13 +14,15 @@ OUTCOMES = ["accuracy", "auroc", "sensitivity", "specificity", "f1", "brier"]
 WARNING = "SYNTHETIC DATA - NOT A RESULT"
 
 SPSS = """* {title}.
-* Put the full path to results_for_spss.csv in the FILE line if SPSS cannot find it.
+* Put the full path to results_for_spss.csv in the FILE line if PSPP or SPSS cannot find it.
 GET DATA /TYPE=TXT /FILE='results_for_spss.csv' /DELIMITERS=',' /QUALIFIER='"'
   /ARRANGEMENT=DELIMITED /FIRSTCASE=2 /VARIABLES={variables}.
-VARIABLE LABELS accuracy 'Accuracy (%)' auroc 'AUROC'.
+VARIABLE LABELS accuracy 'Accuracy (%)' auroc 'AUROC' sensitivity 'Sensitivity (%)'
+  specificity 'Specificity (%)' f1 'F1 (%)' brier 'Brier score'.
+SET FORMAT=F8.4.
 VALUE LABELS group 1 'ResNet-50' 2 'ConvNeXt-V2 + ViT fusion'.
 T-TEST GROUPS=group(1 2) /VARIABLES={outcomes} /CRITERIA=CI(.95).
-GRAPH /BAR(SIMPLE)=MEAN(accuracy) BY group /INTERVAL SD(1.0).
+GRAPH /BAR(SIMPLE)=MEAN(accuracy) BY group.
 """
 
 
@@ -94,12 +96,12 @@ def main():
     df[PERCENT] *= 100
     groups, tests = group_statistics(df), independent_tests(df)
 
-    export = ["run", "group", *OUTCOMES, "precision", "train_minutes", "inference_ms"]
+    export = ["run", "fold", "seed", "group", *OUTCOMES, "precision", "train_minutes", "inference_ms"]
     spss = df[export].copy()
     if synthetic:
         spss["note"] = WARNING
     spss.to_csv(out / "results_for_spss.csv", index=False)
-    kinds = " ".join(f"{c} {'F3.0' if c in ('run', 'group') else 'F12.6'}" for c in export)
+    kinds = " ".join(f"{c} {'F3.0' if c in ('run', 'fold', 'seed', 'group') else 'F12.6'}" for c in export)
     kinds += " note A40" if synthetic else ""
     (out / "analysis.sps").write_text(SPSS.format(
         title=WARNING if synthetic else "Independent samples t-test, 20 runs per group",
