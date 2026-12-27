@@ -1,0 +1,15 @@
+# FINAL settings of the second experiment, fixed on 27 December 2026 before any final run.
+# Each model had 8 trials written down beforehand (trials.yaml), then 2 more seeds for its best 3.
+# Picked by mean VALIDATION AUROC only (15 runs each); test folds were not used:
+#   ResNet-50 = "pretrain" 0.9185, ConvNeXt-V2 + ViT fusion = "all" 0.9156.
+# Main outcome: test accuracy, 20 runs per model (5 folds x seeds 1-4), run once.
+group1:
+  disease_pretrain: true
+  train_normals_per_positive: 0
+  ema: 0.0
+  freeze_epochs: 0
+group2:
+  disease_pretrain: true
+  train_normals_per_positive: 3
+  ema: 0.98
+  freeze_epochs: 3
